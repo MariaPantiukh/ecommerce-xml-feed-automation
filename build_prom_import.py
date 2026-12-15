@@ -42,6 +42,7 @@ export match what this script expects (see HEADER_VARIANTS below).
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import sys
 from pathlib import Path
@@ -101,7 +102,68 @@ def load_column_map(ws) -> dict[str, int]:
     return col_map
 
 
-def update_workbook(base_path: Path, output_path: Path, mode: str = "both") -> None:
+def read_sku_list(path: Optional[Path]) -> set[str]:
+    """Reads a plain-text list of SKUs (one per line, '#' starts a comment).
+    A missing file is fine and simply means an empty list."""
+    if path is None or not path.exists():
+        return set()
+    skus = set()
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.split("#", 1)[0].strip()
+        if line:
+            skus.add(line)
+    return skus
+
+
+def load_state(path: Optional[Path]) -> dict[str, set[str]]:
+    if path is None or not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return {src: set(skus) for src, skus in raw.items()}
+    except (ValueError, OSError):
+        log.warning("Could not read state file %s — starting with an empty one.", path)
+        return {}
+
+
+def save_state(path: Path, state: dict[str, set[str]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({src: sorted(skus) for src, skus in sorted(state.items())},
+                   ensure_ascii=False, indent=0),
+        encoding="utf-8",
+    )
+
+
+def find_disappeared(known: dict[str, set[str]]) -> tuple[set[str], dict[str, set[str]]]:
+    """Compares today's SKUs per supplier feed with what we saw in earlier
+    runs. Returns (skus that disappeared from a feed that loaded fine today,
+    updated 'known' state). A feed that failed to load today is ignored
+    entirely, and so is one that suddenly shrank by more than half (that
+    looks like a broken/partial feed, not real removals)."""
+    gone: set[str] = set()
+    new_known = {src: set(skus) for src, skus in known.items()}
+    for src, current in feeds.SOURCE_SKUS.items():
+        previous = known.get(src, set())
+        if previous and len(current) < 0.5 * len(previous):
+            log.warning(
+                "[%s] feed has %d products today vs %d known earlier — looks "
+                "like a broken/partial feed, so NO products are marked as "
+                "removed for it this run.", src, len(current), len(previous))
+        else:
+            gone |= previous - current
+        new_known.setdefault(src, set()).update(current)
+    return gone, new_known
+
+
+def update_workbook(
+    base_path: Path,
+    output_path: Path,
+    mode: str = "both",
+    exclude_path: Optional[Path] = None,
+    unavailable_path: Optional[Path] = None,
+    state_path: Optional[Path] = None,
+) -> None:
     log.info("Loading base export: %s", base_path)
     wb = openpyxl.load_workbook(base_path)
     if SHEET_NAME not in wb.sheetnames:
@@ -125,6 +187,17 @@ def update_workbook(base_path: Path, output_path: Path, mode: str = "both") -> N
         sys.exit(1)
     log.info("Collected fresh data for %d products from suppliers.", len(offers))
 
+    excluded = read_sku_list(exclude_path)
+    force_unavailable = read_sku_list(unavailable_path)
+    gone: set[str] = set()
+    new_state = None
+    if mode in ("stock", "both"):
+        gone, new_state = find_disappeared(load_state(state_path))
+        gone -= set(offers)  # still present in some other working feed
+        if gone:
+            log.info("%d product(s) disappeared from their supplier feed and "
+                     "will be marked as not in stock.", len(gone))
+
     sku_col = col_map["sku"]
     # mode="stock" -> only touch availability/quantity, price stays exactly as in
     # the base export. mode="price" -> only touch price, availability/quantity
@@ -135,6 +208,8 @@ def update_workbook(base_path: Path, output_path: Path, mode: str = "both") -> N
 
     matched_in_base = set()
     updated_rows = 0
+    rows_to_delete = []
+    marked_unavailable = 0
 
     for row in range(2, ws.max_row + 1):
         sku_cell = ws.cell(row=row, column=sku_col)
@@ -142,9 +217,30 @@ def update_workbook(base_path: Path, output_path: Path, mode: str = "both") -> N
         if not sku:
             continue
         sku = str(sku).strip()
+
+        if sku in excluded:
+            rows_to_delete.append(row)  # removed from the import file entirely
+            continue
+
+        # The manual "unavailable" list always wins, even if a supplier still lists it.
+        force = bool(avail_col and sku in force_unavailable)
+        if force:
+            ws.cell(row=row, column=avail_col).value = "-"
+            if qty_col:
+                ws.cell(row=row, column=qty_col).value = 0
+            marked_unavailable += 1
+
         offer = offers.get(sku)
         if offer is None:
-            continue  # this existing product has no fresh data from suppliers today — leave it untouched
+            # No fresh data today. Normally we leave the row untouched, BUT if
+            # this product vanished from its supplier's feed (or is on the
+            # manual list), it must be switched to "not in stock".
+            if avail_col and not force and sku in gone:
+                ws.cell(row=row, column=avail_col).value = "-"
+                if qty_col:
+                    ws.cell(row=row, column=qty_col).value = 0
+                marked_unavailable += 1
+            continue
 
         matched_in_base.add(sku)
         changed = False
@@ -156,11 +252,11 @@ def update_workbook(base_path: Path, output_path: Path, mode: str = "both") -> N
             except ValueError:
                 pass
 
-        if avail_col and offer.available is not None:
+        if avail_col and not force and offer.available is not None:
             ws.cell(row=row, column=avail_col).value = "+" if offer.available else "-"
             changed = True
 
-        if qty_col and offer.quantity is not None:
+        if qty_col and not force and offer.quantity is not None:
             try:
                 ws.cell(row=row, column=qty_col).value = int(feeds.normalize_qty(offer.quantity))
                 changed = True
@@ -169,6 +265,13 @@ def update_workbook(base_path: Path, output_path: Path, mode: str = "both") -> N
 
         if changed:
             updated_rows += 1
+
+    for row in reversed(rows_to_delete):
+        ws.delete_rows(row)
+    if rows_to_delete:
+        log.info("Removed %d excluded product row(s) from the import file.", len(rows_to_delete))
+    if marked_unavailable:
+        log.info("Marked %d product(s) as not in stock (gone from feed / manual list).", marked_unavailable)
 
     not_in_base = set(offers.keys()) - matched_in_base
     field_desc = {"stock": "availability/quantity", "price": "price", "both": "price/availability/quantity"}[mode]
@@ -182,6 +285,8 @@ def update_workbook(base_path: Path, output_path: Path, mode: str = "both") -> N
         )
 
     wb.save(output_path)
+    if state_path is not None and new_state is not None:
+        save_state(state_path, new_state)
     log.info("Done. Import-ready file written to %s", output_path.resolve())
 
 
@@ -218,6 +323,16 @@ def main() -> int:
              "quantity as in the base export; both — update all three "
              "(default).",
     )
+    parser.add_argument("--exclude-file", default="exclude_skus.txt",
+                         help="Text file with SKUs (one per line) to drop from the import file "
+                              "completely, e.g. products you deleted from the site.")
+    parser.add_argument("--unavailable-file", default="unavailable_skus.txt",
+                         help="Text file with SKUs (one per line) that must always be set to "
+                              "'not in stock' (stock/both modes).")
+    parser.add_argument("--state", default=None,
+                         help="JSON file remembering which SKUs each supplier feed had in earlier "
+                              "runs, so products that vanish from a feed get marked as not in "
+                              "stock. Only used in stock/both modes.")
     parser.add_argument("--inspect", action="store_true",
                          help="Just show which columns were detected in --base and exit.")
     args = parser.parse_args()
@@ -231,7 +346,12 @@ def main() -> int:
         inspect_base(base_path)
         return 0
 
-    update_workbook(base_path, Path(args.output), mode=args.mode)
+    update_workbook(
+        base_path, Path(args.output), mode=args.mode,
+        exclude_path=Path(args.exclude_file) if args.exclude_file else None,
+        unavailable_path=Path(args.unavailable_file) if args.unavailable_file else None,
+        state_path=Path(args.state) if args.state else None,
+    )
     return 0
 
 
