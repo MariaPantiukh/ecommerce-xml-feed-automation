@@ -339,8 +339,16 @@ def inspect_source(src: dict) -> None:
 # 6. MERGING SOURCES
 # --------------------------------------------------------------------------
 
+# Filled by collect_offers(): for every feed that was downloaded AND parsed
+# successfully, the set of SKUs it contained today. Feeds that failed are
+# NOT in here, so callers can tell "product disappeared from a working
+# feed" apart from "the feed was temporarily unreachable".
+SOURCE_SKUS: dict[str, set[str]] = {}
+
+
 def collect_offers() -> dict[str, Offer]:
     merged: dict[str, tuple[int, Offer]] = {}  # sku -> (priority, offer)
+    SOURCE_SKUS.clear()
 
     for src in sorted(SOURCES, key=lambda s: s.get("priority", 999)):
         name, url, priority = src["name"], src["url"], src.get("priority", 999)
@@ -364,17 +372,20 @@ def collect_offers() -> dict[str, Offer]:
             continue
 
         count_ok, count_skipped, count_no_name = 0, 0, 0
+        seen_here: set[str] = set()
         for item in items:
             offer = extract_offer(item, name)
             if offer is None:
                 count_skipped += 1
                 continue
+            seen_here.add(offer.sku)
             if not offer.name:
                 count_no_name += 1
             existing = merged.get(offer.sku)
             if existing is None or priority < existing[0]:
                 merged[offer.sku] = (priority, offer)
             count_ok += 1
+        SOURCE_SKUS[name] = seen_here
         log.info(
             "[%s] processed: %d, skipped (no SKU): %d",
             name, count_ok, count_skipped,
